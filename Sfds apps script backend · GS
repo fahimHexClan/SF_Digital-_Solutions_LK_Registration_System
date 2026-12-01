@@ -1,102 +1,236 @@
-/**
- * SF Digital Solutions LK — Course Registration Backend
- * ---------------------------------------------------------------
- * SETUP (one time, ~5 minutes):
- * 1. Go to https://sheets.google.com and create a new blank spreadsheet.
- *    Name it something like "SFDS Course Registrations".
- * 2. In the sheet, go to Extensions > Apps Script.
- * 3. Delete any placeholder code in the editor and paste this entire file in.
- * 4. Click Deploy > New deployment.
- *    - Click the gear icon next to "Select type" and choose "Web app".
- *    - Description: anything (e.g. "SFDS registration receiver").
- *    - Execute as: Me.
- *    - Who has access: Anyone.
- *    - Click Deploy, then Authorize access (it's your own script, so approve it).
- * 5. Copy the "Web app URL" it gives you (ends in /exec).
- * 6. Paste that URL into CONFIG.googleScriptURL near the top of the
- *    course-registration.html <script> tag.
- * That's it — every submitted registration will now appear as a new row
- * in this spreadsheet, with a link to the payment screenshot in Drive.
- * ---------------------------------------------------------------
- * If you ever change the form fields, update the HEADERS array below
- * and the sheet.appendRow(...) call to match.
+/** SFDS Campus registration backend V2.0
+ * V2.1: replace Code.gs in bound spreadsheet; add Registration.html before deploying.
+ * Existing doPost clients are supported, but their opaque response is not verified.
+ * Open the existing registrations tab, run setupRegistration once,
+ * run testAdminEmail, then update the existing web app deployment.
+ * Do not run doPost manually. Existing first 12 columns are preserved.
  */
-
-const SCREENSHOT_FOLDER_NAME = 'SFDS Payment Screenshots';
-
+const ADMIN_EMAIL = 'info@sfdigitalsolutions.lk';
+const SENDER_NAME = 'SFDS Campus - Admissions';
 const HEADERS = [
-  'Timestamp', 'Reference ID', 'Full Name', 'Email', 'Mobile',
-  'NIC / Passport', 'WhatsApp', 'Address', 'Course', 'Plan',
-  'Amount (Rs.)', 'Payment Screenshot'
+  'Timestamp','Reference ID','Full Name','Email','Mobile','NIC / Passport',
+  'WhatsApp','Address','Course','Plan','Amount (Rs.)','Payment Screenshot',
+  'Payment Type','Original Reference ID','Course ID','Bank','Offers',
+  'Declared Balance (Rs.)','Declared Course Total (Rs.)','Payment Status',
+  'Admin Email Status','Student Email Status','Reference Match','Submission Hash'
 ];
+const COURSE_IDS = ['compbasics','diploma','ai','marketing','aivideo','metaads','sinhala'];
 
+function requireOwner_() {
+  const active = Session.getActiveUser().getEmail();
+  const effective = Session.getEffectiveUser().getEmail();
+  if (!active || active.toLowerCase() !== effective.toLowerCase()) throw new Error('Owner only');
+}
+function setupRegistration() {
+  requireOwner_();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw new Error('Open the existing spreadsheet first.');
+  const sheet = ss.getActiveSheet();
+  const p = PropertiesService.getScriptProperties();
+  if (p.getProperty('SFDS_SHEET_ID') &&
+      (p.getProperty('SFDS_BOOK_ID') !== ss.getId() ||
+       p.getProperty('SFDS_SHEET_ID') !== String(sheet.getSheetId()))) {
+    throw new Error('Already configured for a different tab. Check script properties.');
+  }
+  ensureHeaders_(sheet);
+  let folderId = p.getProperty('SFDS_PRIVATE_FOLDER_ID');
+  if (!folderId) {
+    // New folder avoids inheriting the old folder's public sharing settings.
+    const folder = DriveApp.createFolder('SFDS Payment Screenshots - Private V2');
+    folder.setSharing(DriveApp.Access.PRIVATE, DriveApp.Permission.NONE);
+    folderId = folder.getId();
+  }
+  p.setProperties({SFDS_BOOK_ID:ss.getId(), SFDS_SHEET_ID:String(sheet.getSheetId()),
+    SFDS_PRIVATE_FOLDER_ID:folderId});
+  console.log('Setup complete. Check Drive and Sheet access.');
+}
+
+function ensureHeaders_(sheet) {
+  if (sheet.getMaxColumns() < HEADERS.length) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), HEADERS.length-sheet.getMaxColumns());
+  }
+  if (sheet.getLastRow() > 0) {
+    const existing = sheet.getRange(1,1,1,HEADERS.length).getDisplayValues()[0];
+    for (let i=0;i<HEADERS.length;i++) {
+      if ((i<12 && existing[i]!==HEADERS[i]) || (existing[i] && existing[i]!==HEADERS[i])) {
+        throw new Error('Unexpected header in column '+(i+1)+'. Back up and check the tab.');
+      }
+      if (!existing[i] && i>=12 && sheet.getLastRow()>1 &&
+          !sheet.getRange(2,i+1,sheet.getLastRow()-1,1).isBlank()) {
+        throw new Error('Existing data in unnamed column '+(i+1));
+      }
+    }
+  }
+  sheet.getRange(1,1,1,HEADERS.length).setValues([HEADERS]).setFontWeight('bold');
+  sheet.setFrozenRows(1);
+}
+
+function testAdminEmail() {
+  requireOwner_();
+  MailApp.sendEmail({to:ADMIN_EMAIL, subject:'SFDS V2 - Email setup test',
+    body:'This is a test from SFDS Campus. Please confirm receipt and check your Spam folder.',
+    name:SENDER_NAME, replyTo:ADMIN_EMAIL});
+  console.log('MailApp accepted test. Check inbox. Remaining recipients: '+MailApp.getRemainingDailyQuota());
+}
+
+// Hosted form returns a readable server response via google.script.run.
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Registration')
+    .setTitle('SFDS Campus - Course Registration')
+    .addMetaTag('viewport','width=device-width, initial-scale=1');
+}
+// Legacy GitHub form remains compatible until links are updated.
 function doPost(e) {
   try {
-    const data = JSON.parse(e.postData.contents);
-    const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
-
-    if (sheet.getLastRow() === 0) {
-      sheet.appendRow(HEADERS);
-      sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold');
+    if (!e || !e.postData || !e.postData.contents || e.postData.contents.length > 6000000)
+      throw new Error('Invalid request size');
+    return json_(processRegistration_(JSON.parse(e.postData.contents)));
+  } catch(err) { return json_({status:'error',message:'Unable to process submission. Contact SFDS.'}); }
+}
+function submitRegistrationData(raw) {
+  return processRegistration_(raw);
+}
+function processRegistration_(raw) {
+  let lock;
+  try {
+    if (!raw || JSON.stringify(raw).length > 6000000) throw new Error('Invalid request size');
+    const d = parse_(raw);
+    const digest = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify([d,raw.screenshotBase64])));
+    lock = LockService.getScriptLock();
+    lock.waitLock(25000);
+    const p = PropertiesService.getScriptProperties();
+    const ss = SpreadsheetApp.openById(p.getProperty('SFDS_BOOK_ID'));
+    const sheet = ss.getSheets().find(s=>String(s.getSheetId())===p.getProperty('SFDS_SHEET_ID'));
+    if (!sheet) throw new Error('Run setupRegistration first');
+    const last = sheet.getLastRow();
+    const rows = last>1 ? sheet.getRange(2,1,last-1,HEADERS.length).getDisplayValues() : [];
+    const previous = rows.find(r=>r[1]===d.refId);
+    if(previous) return previous[23]===digest ? {status:'success',duplicate:true} : {status:'error',message:'Reference conflict. Please contact SFDS before submitting again.'};
+    // Basic abuse guard only; not a replacement for CAPTCHA / authenticated proxy.
+    const day = Utilities.formatDate(new Date(),'Asia/Colombo','yyyy-MM-dd');
+    const key = 'SFDS_DAILY_COUNT';
+    const count = p.getProperty('SFDS_DAILY_DATE')===day ? Number(p.getProperty(key)||0) : 0;
+    if (count>=100) throw new Error('Daily submission guard reached');
+    let match = 'Not applicable';
+    if (d.paymentType==='2nd installment') {
+      const candidates = rows.filter(r=>r[1]===d.originalRefId &&
+        (!r[12] || r[12]==='New registration') && r[9]==='Installment 1 of 2' &&
+        phone_(r[4])===d.mobile && (r[14] ? r[14]===d.courseId : decode_(r[8])===d.course));
+      d.email = '';
+      if (candidates.length===1 && emailOK_(candidates[0][3])) {
+        d.email = candidates[0][3].trim();
+        match = 'Matched reference, mobile and course';
+      } else match = 'Manual review required';
     }
-
-    const screenshotLink = saveScreenshotToDrive(data);
-
-    sheet.appendRow([
-      new Date(),
-      data.refId || '',
-      data.fullName || '',
-      data.email || '',
-      data.mobile || '',
-      data.nic || '',
-      data.whatsapp || '',
-      data.address || '',
-      data.course || '',
-      data.plan || '',
-      data.amount || '',
-      screenshotLink
-    ]);
-
-    return ContentService
-      .createTextOutput(JSON.stringify({ status: 'success' }))
-      .setMimeType(ContentService.MimeType.JSON);
-
+    const slip = saveSlip_(raw.screenshotBase64,d.refId,p.getProperty('SFDS_PRIVATE_FOLDER_ID'));
+    sheet.appendRow([new Date(),cell_(d.refId),cell_(d.fullName),cell_(d.email),cell_(d.mobile),
+      cell_(d.nic),cell_(d.whatsapp),cell_(d.address),cell_(d.course),cell_(d.plan),d.amount,slip,
+      cell_(d.paymentType),cell_(d.originalRefId),cell_(d.courseId),cell_(d.bank),cell_(d.offers),
+      d.balance,d.total,'Pending verification','Pending',d.email?'Pending':'Manual review - no matched email',match,cell_(digest)]);
+    const row = sheet.getLastRow();
+    SpreadsheetApp.flush();
+    p.setProperties({SFDS_DAILY_DATE:day,SFDS_DAILY_COUNT:String(count+1)});
+    // Registration remains saved if either mail fails. Each attempt is independent.
+    sendTracked_(sheet,row,21,()=>sendAdmin_(d,slip,ss.getUrl(),match));
+    if (d.email) sendTracked_(sheet,row,22,()=>sendStudent_(d));
+    return {status:'success'};
   } catch (err) {
-    return ContentService
-      .createTextOutput(JSON.stringify({ status: 'error', message: err.toString() }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
+    console.error('Registration failed: '+err.message);
+    return {status:'error',message:'Unable to process submission. Check the details or contact SFDS before retrying.'};
+  } finally { if(lock && lock.hasLock()) lock.releaseLock(); }
 }
 
-/**
- * Decodes the base64 screenshot sent from the form and saves it into a
- * Drive folder, returning a shareable link. Falls back to just the
- * filename if no base64 data was sent (e.g. CONFIG wasn't updated yet).
- */
-function saveScreenshotToDrive(data) {
-  if (!data.screenshotBase64) {
-    return data.screenshotFileName || '(no screenshot received)';
-  }
-  const match = data.screenshotBase64.match(/^data:(.+);base64,(.*)$/);
-  if (!match) return data.screenshotFileName || '(unrecognized file data)';
-
-  const contentType = match[1];
-  const base64 = match[2];
-  const folder = getOrCreateFolder(SCREENSHOT_FOLDER_NAME);
-  const fileName = (data.refId || 'unknown') + '_' + (data.screenshotFileName || 'screenshot');
-  const blob = Utilities.newBlob(Utilities.base64Decode(base64), contentType, fileName);
-  const file = folder.createFile(blob);
-
-  // Anyone with the link can view — needed so you can click straight from
-  // the sheet without re-requesting access each time. The link itself is
-  // not guessable/public, but avoid posting the sheet or folder publicly
-  // since screenshots may contain bank details.
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+function parse_(r) {
+  if (!r || typeof r!=='object') throw new Error('Invalid payload');
+  const t = (k,n)=>String(r[k]==null?'':r[k]).trim().slice(0,n);
+  const d = {refId:t('refId',40),originalRefId:t('originalRefId',40),paymentType:t('paymentType',40),
+    fullName:t('fullName',150),email:t('email',254),mobile:phone_(t('mobile',30)),
+    whatsapp:phone_(t('whatsapp',30)),nic:t('nic',40),address:t('address',500),
+    course:decode_(t('course',150)),courseId:t('courseId',30),plan:t('plan',60),
+    bank:t('paidToBank',120),offers:t('offers',150),amount:Number(r.amount),
+    balance:r.balanceDue==='' || r.balanceDue==null?'':Number(r.balanceDue),
+    total:r.courseTotal==='' || r.courseTotal==null?'':Number(r.courseTotal)};
+  const second = d.paymentType==='2nd installment';
+  if (!(second || d.paymentType==='New registration') ||
+      !(second ? /^SFDS2-\d{6}-(?:\d{4}|[A-F0-9]{12})$/ : /^SFDS-\d{6}-(?:\d{4}|[A-F0-9]{12})$/).test(d.refId) ||
+      !COURSE_IDS.includes(d.courseId) || !d.course || d.fullName.length<2 ||
+      !/^0\d{9}$/.test(d.mobile) || !/^0\d{9}$/.test(d.whatsapp) ||
+      !Number.isFinite(d.amount) || d.amount<=0 || d.amount>1000000 ||
+      [d.balance,d.total].some(x=>x!=='' && (!Number.isFinite(x)||x<0||x>1000000)))
+    throw new Error('Invalid registration fields');
+  if (second) {
+    if (!/^SFDS-\d{6}-(?:\d{4}|[A-F0-9]{12})$/.test(d.originalRefId) || d.plan!=='Installment 2 of 2')
+      throw new Error('Invalid original reference');
+  } else if (!emailOK_(d.email) || !['Full payment','Installment 1 of 2'].includes(d.plan) ||
+      d.nic.length<5 || d.address.length<5) throw new Error('Invalid student details');
+  return d;
+}
+function phone_(s) {
+  let d=String(s||'').replace(/\D/g,'');
+  if(d.startsWith('94') && d.length===11) d='0'+d.slice(2);
+  if(d.length===9) d='0'+d;
+  return d;
+}
+function emailOK_(s) { return /^[^\s@,;<>]+@[^\s@,;<>]+\.[a-z]{2,}$/i.test(String(s||'').trim()); }
+function decode_(s) { return String(s||'').replace(/&amp;/g,'&'); }
+function cell_(s) { return s===''?'':"'"+String(s); } // preserve leading zeros; prevent formula injection
+function html_(s) { return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function json_(v) { return ContentService.createTextOutput(JSON.stringify(v)).setMimeType(ContentService.MimeType.JSON); }
+function saveSlip_(data,ref,folderId) {
+  const m=String(data||'').match(/^data:(image\/jpeg|image\/png|image\/webp|application\/pdf);base64,([A-Za-z0-9+/=]+)$/);
+  if(!m) throw new Error('Payment slip required (JPG, PNG, WebP or PDF)');
+  const bytes=Utilities.base64Decode(m[2]);
+  if(!bytes.length || bytes.length>4*1024*1024) throw new Error('Slip exceeds 4 MB');
+  const ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','application/pdf':'pdf'}[m[1]];
+  const file=DriveApp.getFolderById(folderId).createFile(Utilities.newBlob(bytes,m[1],ref+'.'+ext));
+  // No public sharing: only authorized Drive users can open this link.
   return file.getUrl();
 }
-
-function getOrCreateFolder(name) {
-  const existing = DriveApp.getFoldersByName(name);
-  if (existing.hasNext()) return existing.next();
-  return DriveApp.createFolder(name);
+function sendTracked_(sheet,row,col,send) {
+  try {
+    if(MailApp.getRemainingDailyQuota()<1) {sheet.getRange(row,col).setValue('Deferred - quota');return;}
+    send();
+    sheet.getRange(row,col).setValue('Sent');
+  } catch(err) {
+    console.error('Email attempt failed at row '+row+', column '+col);
+    sheet.getRange(row,col).setValue('Failed - review manually');
+  }
+}
+function money_(n) { return n===''?'Not supplied':'LKR '+Number(n).toLocaleString('en-LK'); }
+function table_(pairs) {
+  return '<table style="width:100%;border-collapse:collapse;font-size:14px">'+pairs.map(([k,v])=>
+    '<tr><td style="padding:10px;border-bottom:1px solid #e7e9f4;color:#59647a">'+html_(k)+
+    '</td><td style="padding:10px;border-bottom:1px solid #e7e9f4;font-weight:600;color:#0b1a45">'+html_(v)+'</td></tr>').join('')+'</table>';
+}
+function emailLayout_(title,intro,pairs,closing) {
+  return '<div style="background:#f6f7fc;padding:20px;font-family:Arial,sans-serif;color:#26324a">'+
+    '<div style="max-width:620px;margin:auto;background:white;border:1px solid #e7e9f4;border-radius:12px;overflow:hidden">'+
+    '<div style="background:#0b1a45;color:white;padding:25px"><strong>SF DIGITAL SOLUTIONS LK</strong><p style="margin:7px 0 0;color:#d4ddff">SFDS Campus | Admissions</p></div>'+
+    '<div style="padding:24px"><h2 style="color:#0b1a45;margin-top:0">'+html_(title)+'</h2><p style="line-height:1.6">'+html_(intro)+'</p>'+
+    '<p style="color:#945a12;background:#fff5e6;padding:10px">Payment verification pending</p>'+table_(pairs)+
+    '<div style="line-height:1.6;margin-top:20px">'+closing+'</div></div>'+
+    '<div style="background:#eef3ff;padding:18px;text-align:center;font-size:13px">WhatsApp: +94 78 519 4631<br><a href="mailto:'+ADMIN_EMAIL+'">'+ADMIN_EMAIL+'</a><br><a href="https://sfdigitalsolutions.lk">sfdigitalsolutions.lk</a><p>Automated message from SFDS Campus</p></div></div></div>';
+}
+function sendAdmin_(d,slip,sheetUrl,match) {
+  const pairs=[['Reference ID',d.refId],['Submission',d.paymentType],['Original Reference',d.originalRefId||'-'],
+    ['Student',d.fullName],['Email',d.email||'Not matched'],['Mobile',d.mobile],['WhatsApp',d.whatsapp],
+    ['Course',d.course],['Plan',d.plan],['Declared amount',money_(d.amount)],['Declared balance',money_(d.balance)],
+    ['Bank',d.bank||'-'],['Offers',d.offers||'None'],['Reference check',match]];
+  const closing='<p>Verify the actual bank transaction and the declared fee / offers before approving.</p><p><a href="'+html_(slip)+'">Open private payment slip</a> | <a href="'+html_(sheetUrl)+'">Open registration sheet</a></p>';
+  MailApp.sendEmail({to:ADMIN_EMAIL,subject:'SFDS | '+d.paymentType+' | '+d.refId,
+    name:SENDER_NAME,replyTo:ADMIN_EMAIL,
+    body:pairs.map(x=>x.join(': ')).join('\n')+'\nPayment verification pending.\nSlip: '+slip+'\nSheet: '+sheetUrl,
+    htmlBody:emailLayout_('New payment submission','A new submission has been saved.',pairs,closing)});
+}
+function sendStudent_(d) {
+  const second=d.paymentType==='2nd installment';
+  const title=second?'Installment submission received':'Registration received';
+  // Do not include NIC, address, payment slip, bank data or private record links.
+  const pairs=[['Reference ID',d.refId],['Course',d.course],['Payment plan',d.plan],['Submitted amount',money_(d.amount)]];
+  if (!second && d.balance!=='') pairs.push(['Declared remaining balance',money_(d.balance)]);
+  const intro='Thank you for your submission to SFDS Campus. We have received your details and payment slip.';
+  const closing='Our admissions team will verify your payment and contact you with the next steps. This message is not a payment receipt or admission approval. Please keep your Reference ID.';
+  MailApp.sendEmail({to:d.email,subject:'SFDS Campus | '+title+' | '+d.refId,name:SENDER_NAME,replyTo:ADMIN_EMAIL,
+    body:intro+'\n'+pairs.map(x=>x.join(': ')).join('\n')+'\n'+closing+'\nWhatsApp: +94 78 519 4631',
+    htmlBody:emailLayout_(title,intro,pairs,'<p>'+html_(closing)+'</p>')});
 }
